@@ -1,4 +1,35 @@
-## Commands to run before building any infra
+## Deploy from KodeKloud AWS Playground
+
+Use the temporary AWS account and credentials provided by the active KodeKloud
+playground. Do not substitute personal AWS keys or run `aws configure` unless
+the playground specifically requires it. This Terraform configuration uses
+`us-east-1`; use the same playground session and region throughout.
+
+From the Terraform repository, review the plan before applying:
+
+```bash
+cd /home/megha/github/aws_buildagent_infra
+terraform init
+terraform fmt -check -recursive
+terraform validate
+terraform plan -out=tfplan
+terraform apply tfplan
+```
+
+If you already applied the stack in the current playground, do not apply it
+again; continue with **Find the EC2 instance** below.
+
+Terraform state is currently local; no S3 backend is configured. Keep
+`terraform.tfstate` with the playground workspace. Do not run `terraform apply`
+from a fresh workspace against resources already created by another state file.
+No EC2 SSH key pair is needed: the instance has no public IP or inbound SSH
+rule. Use Systems Manager Session Manager from the same playground credentials.
+
+## Legacy setup reference (not required in KodeKloud)
+
+The following AWS credential, SSH key, and S3 setup commands are not needed for
+the KodeKloud deployment above. Creating the S3 bucket here does not configure
+remote Terraform state.
 ```bash
 terraform version # to check if terraform is installed or not
 aws --version # to check if we can work with aws cli or aws cli is installed or not
@@ -60,8 +91,10 @@ aws ec2 describe-instances --region us-east-1 \
   --query 'Reservations[].Instances[].{ID:InstanceId,AMI:ImageId,Profile:IamInstanceProfile.Arn}' \
   --output table
 
+export INSTANCE_ID=i-REPLACE_WITH_ID_FROM_OUTPUT
+
 aws ec2 describe-instances --region us-east-1 \
-  --instance-ids i-0744e5f3b6a997702 \
+  --instance-ids "$INSTANCE_ID" \
   --query 'Reservations[0].Instances[0].{State:State.Name,Subnet:SubnetId,PublicIP:PublicIpAddress,Profile:IamInstanceProfile.Arn}' \
   --output table
 ```
@@ -73,82 +106,97 @@ aws ssm start-session \
   --target "$INSTANCE_ID"
 ```
 
-## Run the Project 1 bootstrap script
+## Install and register the GitHub Actions runner
 
-The bootstrap script uses relative paths such as `ansible/playbook.yml` and `scripts/health-check.py`. Therefore, run it from the root of the cloned bootstrap repository.
+Terraform creates an Ubuntu 24.04 EC2 instance. Connect with Session Manager,
+then run the framework bootstrap from the root of its cloned repository. The
+bootstrap installs Docker, Ansible and its required collections, registers
+the actual GitHub runner, and creates the `build-agent` service.
 
 ### 1. Install Git on the EC2 instance
 
-In the Session Manager shell:
+In the Session Manager shell, verify the OS and install Git:
 
 ```bash
+cat /etc/os-release
 sudo apt-get update
 sudo apt-get install -y git
 ```
 
+Confirm the output identifies Ubuntu 24.04 before continuing.
+
 ### 2. Clone the bootstrap repository
 
-Replace the URL with the repository’s HTTPS clone URL:
+Clone the framework repository. Its directory uses hyphens, not underscores:
 
 ```bash
-sudo git clone https://github.com/OWNER/BOOTSTRAP-REPOSITORY.git \
+sudo git clone https://github.com/megha910825/ci-agnostic-build-agent-framework.git \
   /opt/build-agent-bootstrap
 ```
 
-For a private repository, use an approved authentication method. Do not put a personal access token in the clone URL, shell history, this README, or Terraform user data.
+For a private repository, use an approved authentication method. Do not put a
+personal access token in the clone URL, shell history, this README, or Terraform
+user data.
 
 ### 3. Check the repository contents
 
 ```bash
 cd /opt/build-agent-bootstrap
 ls -la
+test -f scripts/bootstrap.sh
+test -f ansible/playbook.yml
+test -f ansible/inventory/hosts.yml
+test -f scripts/health-check.py
 ```
 
-Confirm it contains at least:
-
-```text
-bootstrap.sh
-ansible/playbook.yml
-ansible/roles/
-scripts/health-check.py
-```
-
-The exact role and script paths should match the bootstrap script.
+The bootstrap script must be run from this repository root because it expects
+these relative paths.
 
 ### 4. Run the bootstrap script
 
-Run it from the repository root:
+In GitHub, open the target repository or organization’s **Settings → Actions →
+Runners → New self-hosted runner** page. Use its HTTPS runner scope URL and
+generate a short-lived registration token immediately before running the
+bootstrap. In the Session Manager shell:
 
 ```bash
 cd /opt/build-agent-bootstrap
-
-sudo env \
-  CI_SYSTEM=github-actions \
-  AGENT_VERSION=2.311.0 \
-  WORK_DIR=/opt/build-agent \
-  bash ./bootstrap.sh
+sudo bash scripts/bootstrap.sh
 ```
 
-The script checks for Docker, Python, and Ansible, then runs the Ansible playbook. The playbook and all roles must support the EC2 operating system (Ubuntu in this configuration).
-
-> The example version is the value currently set in the script. Verify it is still supported before using it. Do not assume the script successfully registers a GitHub runner: confirm that the `agent-setup` role implements registration.
+The script prompts for the runner scope URL and token without echoing the
+token. Do not paste the token into a shell command or save it in Terraform,
+user data, a repository, or a file. The default runner version is set in
+`scripts/bootstrap.sh`; change it only to a currently supported GitHub runner
+release.
 
 ### 5. Verify the result
 
-Check the service if the role creates a systemd service named `build-agent`:
-
 ```bash
+sudo systemctl status docker --no-pager
 sudo systemctl status build-agent --no-pager
-```
-
-Run the project health check:
-
-```bash
-cd /opt/build-agent-bootstrap
 sudo python3 scripts/health-check.py --ci github-actions
 ```
 
-If a command fails, capture the first error and relevant Ansible task output. Avoid repeatedly rerunning a partially completed registration process.
+Also confirm the runner shows **Online** on the GitHub Runners settings page.
+If a command fails, capture the first error and relevant Ansible task output.
+Avoid repeatedly rerunning a partially completed registration process.
+Only allow trusted workflows to run on this self-hosted runner; workflow code
+can execute commands on the EC2 host.
+
+### 6. Build the framework's Docker images (optional)
+
+The framework's job examples refer to local images such as
+`build-agent:python`. Build them on the instance before using those examples:
+
+```bash
+cd /opt/build-agent-bootstrap
+sudo docker compose build
+sudo docker images | grep build-agent
+```
+
+If jobs use an image hosted in a registry instead, publish the images there and
+use the registry-qualified image name in the workflow.
 
 ## Runner registration and secrets
 
